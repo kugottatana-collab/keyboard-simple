@@ -83,7 +83,7 @@ static class Setup
             string cmd = "\"" + un + "\" /uninstall" + (root == null ? "" : " \"/root=" + root + "\"");
             k.SetValue("DisplayName", AppName + " RuKeyboard");
             k.SetValue("DisplayIcon", Target);
-            k.SetValue("DisplayVersion", "1.1");
+            k.SetValue("DisplayVersion", "1.2");
             k.SetValue("Publisher", "kugottatana-collab");
             k.SetValue("InstallLocation", Dir);
             k.SetValue("UninstallString", cmd);

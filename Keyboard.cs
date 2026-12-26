@@ -31,6 +31,10 @@ static class Native
 
     [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr h, uint a);
 
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+    [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int size; public RECT monitor, work; public uint flags; }
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+    [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO i);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 
     static INPUT Key(ushort vk, ushort scan, uint flags)
@@ -103,6 +107,10 @@ class KeyboardWindow : Window
     string sentence = "";       // текущее предложение — для истории
     bool clean = true;          // предложение набрано целиком, без перемещений курсора
     PasswordProbe probe;
+    public Border FontMinus, FontPlus, SizeMinus, SizePlus;
+    readonly List<TextBlock> barLabels = new List<TextBlock>();
+    int fontScale = 100;        // размер букв, %
+    readonly DispatcherTimer saveTimer = new DispatcherTimer();
     public Border SnipButton, PinButton, AutoButton, OpacityButton;
     bool auto = true;           // автоточка и заглавные буквы
     int opacity = 100;
@@ -116,7 +124,7 @@ class KeyboardWindow : Window
     {
         Title = "Клавиатура"; WindowStyle = WindowStyle.None; AllowsTransparency = true; ResizeMode = ResizeMode.CanMinimize;
         Topmost = true; ShowActivated = false; Background = B("#ECECEF");
-        FontFamily = new FontFamily("Segoe UI"); MinWidth = 520; MinHeight = 250;
+        FontFamily = new FontFamily("Segoe UI"); MinWidth = 640; MinHeight = 250;
         BorderBrush = B("#B5B5BB"); BorderThickness = new Thickness(1);
         Rect wa = SystemParameters.WorkArea;
         Width = Math.Min(1100, wa.Width); Height = Math.Min(400, wa.Height * 0.45) + StripHeight;
@@ -125,7 +133,11 @@ class KeyboardWindow : Window
         Content = Build();
         ApplyPin(); ApplyAuto();
         repeat.Tick += delegate { repeat.Interval = TimeSpan.FromMilliseconds(40); if (repeatAction != null) repeatAction(); };
-        SizeChanged += delegate { Fonts(); };
+        SizeChanged += delegate { Fonts(); SaveSoon(); };
+        LocationChanged += delegate { SaveSoon(); };
+        // Размер и положение сохраняются сразу после изменения, а не только при закрытии
+        saveTimer.Interval = TimeSpan.FromMilliseconds(500);
+        saveTimer.Tick += delegate { saveTimer.Stop(); SaveSettings(); };
         Closing += delegate { SaveSettings(); };
         SourceInitialized += delegate
         {
@@ -212,7 +224,7 @@ class KeyboardWindow : Window
         DockPanel.SetDock(bar, Dock.Top); root.Children.Add(bar);
         AddBarButton(bar, "✕", "Закрыть", delegate { Close(); });
         AddBarButton(bar, "—", "Свернуть", delegate { WindowState = WindowState.Minimized; });
-        Border size = AddBarButton(bar, "⤡", "Потяните, чтобы изменить размер", null);
+        Border size = AddBarButton(bar, "⤡", "Потяните, чтобы изменить размер. Можно также тянуть за края окна", null);
         PinButton = AddBarButton(bar, "\uE718", "", delegate { pinned = !pinned; ApplyPin(); });
         PinButton.CornerRadius = new CornerRadius(5); PinButton.Margin = new Thickness(0, 4, 0, 4);
         ((TextBlock)PinButton.Child).FontFamily = new FontFamily("Segoe MDL2 Assets");
@@ -224,9 +236,15 @@ class KeyboardWindow : Window
         SnipButton = AddBarButton(bar, "Скриншот", "Выделить область экрана (Win+Shift+S)", delegate { Snip(); });
         SnipButton.Width = 92; SnipButton.Background = KeyBg; SnipButton.BorderBrush = Edge; SnipButton.BorderThickness = new Thickness(1);
         SnipButton.CornerRadius = new CornerRadius(5); SnipButton.Margin = new Thickness(0, 4, 6, 4);
+        AddBarLabel(bar, "Буквы");
+        FontMinus = AddStepButton(bar, "−", "Буквы меньше", delegate { ChangeFont(-10); });
+        FontPlus = AddStepButton(bar, "+", "Буквы больше", delegate { ChangeFont(10); });
+        AddBarLabel(bar, "Окно");
+        SizeMinus = AddStepButton(bar, "−", "Окно меньше", delegate { ChangeSize(1 / 1.1); });
+        SizePlus = AddStepButton(bar, "+", "Окно больше", delegate { ChangeSize(1.1); });
         Border grip = new Border(); grip.Width = 60; grip.Height = 4; grip.CornerRadius = new CornerRadius(2);
         grip.Background = B("#8A8A90"); grip.HorizontalAlignment = HorizontalAlignment.Center; bar.Children.Add(grip);
-        Drag(bar, false); Drag(size, true);
+        Drag(bar, 0, 0); Drag(size, 1, -1);
 
         Strip.Height = StripHeight; Strip.Margin = new Thickness(5, 0, 5, 0);
         DockPanel.SetDock(Strip, Dock.Top); root.Children.Add(Strip);
@@ -245,7 +263,11 @@ class KeyboardWindow : Window
                 MakeKey(k); Grid.SetColumn(k.Box, c++); rg.Children.Add(k.Box); Keys.Add(k);
             }
         }
-        return root;
+        // Невидимые полосы по краям: за них окно растягивается
+        Grid outer = new Grid(); outer.Children.Add(root);
+        for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) if (dx != 0 || dy != 0) AddEdge(outer, dx, dy, 5);
+        for (int dx = -1; dx <= 1; dx += 2) for (int dy = -1; dy <= 1; dy += 2) AddEdge(outer, dx, dy, 10);
+        return outer;
     }
 
     void ApplyPin()
@@ -359,7 +381,7 @@ class KeyboardWindow : Window
     {
         Border b = new Border(); b.CornerRadius = new CornerRadius(5); b.Margin = new Thickness(2.5, 2, 2.5, 4);
         b.Background = bg; b.BorderBrush = Edge; b.BorderThickness = new Thickness(1); b.Padding = new Thickness(8, 0, 8, 0);
-        TextBlock t = new TextBlock(); t.Text = text; t.FontSize = 14; t.TextTrimming = TextTrimming.CharacterEllipsis;
+        TextBlock t = new TextBlock(); t.Text = text; t.FontSize = Math.Max(11, Math.Min(18, 15 * fontScale / 100.0)); t.TextTrimming = TextTrimming.CharacterEllipsis;
         t.Foreground = bg == OnBg ? Brushes.White : Fg;
         t.HorizontalAlignment = HorizontalAlignment.Center; t.VerticalAlignment = VerticalAlignment.Center; b.Child = t;
         Strip.ColumnDefinitions.Add(new ColumnDefinition());
@@ -390,6 +412,65 @@ class KeyboardWindow : Window
 
     void Flush() { Action p = pending; pending = null; if (p != null) p(); }
 
+    void AddEdge(Grid outer, int dx, int dy, double width)
+    {
+        Border b = new Border(); b.Background = Brushes.Transparent; Edges[dx + "," + dy] = b;
+        if (dx != 0) { b.Width = width; b.HorizontalAlignment = dx < 0 ? HorizontalAlignment.Left : HorizontalAlignment.Right; }
+        if (dy != 0) { b.Height = width; b.VerticalAlignment = dy < 0 ? VerticalAlignment.Top : VerticalAlignment.Bottom; }
+        b.Cursor = dx == 0 ? Cursors.SizeNS : dy == 0 ? Cursors.SizeWE : dx == dy ? Cursors.SizeNWSE : Cursors.SizeNESW;
+        outer.Children.Add(b); Drag(b, dx, dy);
+    }
+    public readonly Dictionary<string, Border> Edges = new Dictionary<string, Border>();
+
+    void AddBarLabel(DockPanel bar, string text)
+    {
+        TextBlock t = new TextBlock(); t.Text = text; t.FontSize = 13; t.Foreground = HintFg;
+        t.VerticalAlignment = VerticalAlignment.Center; t.Margin = new Thickness(10, 0, 4, 0);
+        DockPanel.SetDock(t, Dock.Left); bar.Children.Add(t); barLabels.Add(t);
+    }
+    Border AddStepButton(DockPanel bar, string text, string tip, Action click)
+    {
+        Border b = AddBarButton(bar, text, tip, click); DockPanel.SetDock(b, Dock.Left);
+        b.Width = 38; b.Background = KeyBg; b.BorderBrush = Edge; b.BorderThickness = new Thickness(1);
+        b.CornerRadius = new CornerRadius(5); b.Margin = new Thickness(2, 4, 2, 4);
+        ((TextBlock)b.Child).FontSize = 18; ((TextBlock)b.Child).Margin = new Thickness(0, -3, 0, 0);
+        return b;
+    }
+
+    static void StepText(Border b, string text, bool narrow)
+    {
+        TextBlock t = (TextBlock)b.Child; t.Text = text; t.FontSize = narrow ? 14 : 18;
+        t.Margin = new Thickness(0, narrow ? 0 : -3, 0, 0);
+    }
+
+    void ChangeFont(int step)
+    {
+        fontScale = Math.Max(60, Math.Min(150, fontScale + step));
+        Fonts(); stripKey = null; UpdateStrip(); SaveSoon();
+    }
+
+    // Рабочая область монитора, на котором находится клавиатура
+    Rect ScreenArea()
+    {
+        Native.MONITORINFO i = new Native.MONITORINFO(); i.size = Marshal.SizeOf(typeof(Native.MONITORINFO));
+        if (!Native.GetMonitorInfo(Native.MonitorFromWindow(new WindowInteropHelper(this).Handle, 2), ref i)) return SystemParameters.WorkArea;
+        Matrix m = PresentationSource.FromVisual(this).CompositionTarget.TransformFromDevice;
+        return new Rect(m.Transform(new Point(i.work.L, i.work.T)), m.Transform(new Point(i.work.R, i.work.B)));
+    }
+
+    // Пропорции сохраняются, низ и середина окна остаются на месте
+    void ChangeSize(double k)
+    {
+        Rect a = ScreenArea();
+        if (k > 1) k = Math.Max(1, Math.Min(k, Math.Min(a.Width / Width, a.Height * 0.9 / Height)));
+        else k = Math.Min(1, Math.Max(k, Math.Max(MinWidth / Width, MinHeight / Height)));
+        double w = Width * k, h = Height * k, x = Left + (Width - w) / 2, y = Top + Height - h;
+        Left = Math.Max(a.Left, Math.Min(x, a.Right - w)); Top = Math.Max(a.Top, Math.Min(y, a.Bottom - h));
+        Width = w; Height = h;
+    }
+
+    void SaveSoon() { if (IsLoaded) { saveTimer.Stop(); saveTimer.Start(); } }
+
     Border AddBarButton(DockPanel bar, string text, string tip, Action click)
     {
         Border b = new Border(); b.Width = 44; b.Background = Brushes.Transparent; b.ToolTip = tip;
@@ -405,7 +486,7 @@ class KeyboardWindow : Window
     }
 
     // Ручное перетаскивание: системное плохо работает у окон без активации
-    void Drag(FrameworkElement el, bool resize)
+    void Drag(FrameworkElement el, int dx, int dy)
     {
         Point start = new Point(); double x = 0, y = 0, w = 0, h = 0; bool active = false;
         el.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
@@ -418,10 +499,10 @@ class KeyboardWindow : Window
             if (!active) return;
             Vector d = PointToScreen(e.GetPosition(this)) - start;
             d = PresentationSource.FromVisual(this).CompositionTarget.TransformFromDevice.Transform(d);
-            if (!resize) { Left = x + d.X; Top = y + d.Y; return; }
-            // Тянем правый верхний угол
-            Width = Math.Max(MinWidth, w + d.X);
-            double nh = Math.Max(MinHeight, h - d.Y); Top = y + h - nh; Height = nh;
+            if (dx == 0 && dy == 0) { Left = x + d.X; Top = y + d.Y; return; }
+            // Противоположный край остаётся на месте
+            if (dx != 0) { double nw = Math.Max(MinWidth, w + dx * d.X); if (dx < 0) Left = x + w - nw; Width = nw; }
+            if (dy != 0) { double nh = Math.Max(MinHeight, h + dy * d.Y); if (dy < 0) Top = y + h - nh; Height = nh; }
         };
         el.MouseLeftButtonUp += delegate { active = false; el.ReleaseMouseCapture(); };
         el.LostMouseCapture += delegate { active = false; };
@@ -553,12 +634,26 @@ class KeyboardWindow : Window
 
     void Fonts()
     {
-        double u = Math.Min((ActualHeight - 40 - StripHeight) / 5, ActualWidth / 15.5);
+        double col = (ActualWidth - 12) / 15.5, u = Math.Min((ActualHeight - 40 - StripHeight) / 5, col), scale = fontScale / 100.0;
+        if (u <= 0) return;
         foreach (KeyDef k in Keys)
         {
-            k.Main.FontSize = Math.Max(9, u * (k.IsChar || k.Label.Length == 1 ? 0.38 : 0.26));
-            k.Hint.FontSize = Math.Max(8, u * 0.2);
+            bool big = k.IsChar || k.Label.Length == 1;
+            // Не крупнее, чем помещается в клавишу по высоте и ширине
+            double size = Math.Max(9, Math.Min(u * (big ? 0.56 : 0.34) * scale, (u - 8) / 1.3));
+            if (!big && k.Label != "")
+            {
+                k.Main.FontSize = 20; k.Main.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                size = Math.Min(size, 20 * (k.W * col - 14) / Math.Max(1, k.Main.DesiredSize.Width));
+            }
+            k.Main.FontSize = size;
+            k.Hint.FontSize = Math.Max(8, u * 0.21 * Math.Min(1.2, scale));
         }
+        // В узком окне подписи не помещаются, поэтому значок переходит на саму кнопку
+        bool narrow = ActualWidth < 800;
+        foreach (TextBlock t in barLabels) t.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
+        StepText(FontMinus, narrow ? "А−" : "−", narrow); StepText(FontPlus, narrow ? "А+" : "+", narrow);
+        StepText(SizeMinus, narrow ? "▭−" : "−", narrow); StepText(SizePlus, narrow ? "▭+" : "+", narrow);
     }
 
     void LoadSettings()
@@ -570,11 +665,13 @@ class KeyboardWindow : Window
             Rect screen = new Rect(SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop,
                 SystemParameters.VirtualScreenWidth, SystemParameters.VirtualScreenHeight);
             // Не восстанавливать позицию, если окно окажется за экраном
-            if (v[2] >= MinWidth && v[3] >= MinHeight && screen.Contains(new Point(v[0] + v[2] / 2, v[1] + 15)))
+            v[2] = Math.Max(MinWidth, Math.Min(v[2], screen.Width)); v[3] = Math.Max(MinHeight, Math.Min(v[3], screen.Height));
+            if (screen.Contains(new Point(v[0] + v[2] / 2, v[1] + 15)))
             { Left = v[0]; Top = v[1]; Width = v[2]; Height = v[3]; }
             lang = Math.Max(0, Math.Min(2, (int)v[4]));
             if (p.Length > 5) pinned = p[5].Trim() != "0";
             if (p.Length > 7) { auto = p[6].Trim() != "0"; opacity = Math.Max(55, Math.Min(100, int.Parse(p[7]))); }
+            if (p.Length > 9) fontScale = Math.Max(60, Math.Min(150, int.Parse(p[9])));
             if (p.Length > 8) book.UseHistory = p[8].Trim() != "0";
             else { Height += StripHeight; Top -= StripHeight; } // настройки версии без полосы подсказок
         }
@@ -585,7 +682,7 @@ class KeyboardWindow : Window
         try
         {
             Rect r = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
-            File.WriteAllText(ini, string.Format(CultureInfo.InvariantCulture, "{0};{1};{2};{3};{4};{5};{6};{7};{8}", r.X, r.Y, r.Width, r.Height, lang, pinned ? 1 : 0, auto ? 1 : 0, opacity, book.UseHistory ? 1 : 0));
+            File.WriteAllText(ini, string.Format(CultureInfo.InvariantCulture, "{0};{1};{2};{3};{4};{5};{6};{7};{8};{9}", r.X, r.Y, r.Width, r.Height, lang, pinned ? 1 : 0, auto ? 1 : 0, opacity, book.UseHistory ? 1 : 0, fontScale));
         }
         catch { }
     }
